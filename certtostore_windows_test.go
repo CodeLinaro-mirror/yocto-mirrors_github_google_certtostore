@@ -21,9 +21,9 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"fmt"
-	"io/ioutil"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -34,6 +34,8 @@ import (
 )
 
 func TestGetPropertyStr(t *testing.T) {
+	origGetProp := fnGetProperty
+	t.Cleanup(func() { fnGetProperty = origGetProp })
 	err1 := errors.New("test error")
 	tests := []struct {
 		desc    string
@@ -680,151 +682,65 @@ func TestCertByCommonName(t *testing.T) {
 	}
 }
 
-func TestKeyMatch_ClosestTimestamp(t *testing.T) {
-	tmpDir := t.TempDir()
-	now := time.Now()
-
-	knownKeyPath := filepath.Join(tmpDir, "known_key")
-	if err := ioutil.WriteFile(knownKeyPath, []byte("known key content"), 0600); err != nil {
-		t.Fatalf("failed to write known key file: %v", err)
+func TestKeyMatchFromTime(t *testing.T) {
+	type entry struct {
+		name           string
+		offset         time.Duration
+		dir, untrusted bool
 	}
-	if err := os.Chtimes(knownKeyPath, now, now); err != nil {
-		t.Fatalf("failed to set times on known key file: %v", err)
-	}
-
-	searchDir := filepath.Join(tmpDir, "search_dir")
-	if err := os.Mkdir(searchDir, 0755); err != nil {
-		t.Fatalf("failed to create search dir: %v", err)
-	}
-
-	// Candidate with alphabetical priority (starts with 'a'), 2 minutes difference.
-	candA := filepath.Join(searchDir, "a_candidate")
-	if err := ioutil.WriteFile(candA, []byte("cand A"), 0600); err != nil {
-		t.Fatalf("failed to write candA: %v", err)
-	}
-	tA := now.Add(2 * time.Minute)
-	if err := os.Chtimes(candA, tA, tA); err != nil {
-		t.Fatalf("failed to set times on candA: %v", err)
-	}
-
-	// Candidate with closest timestamp (10 seconds difference), starts with 'z'.
-	candZ := filepath.Join(searchDir, "z_candidate")
-	if err := ioutil.WriteFile(candZ, []byte("cand Z"), 0600); err != nil {
-		t.Fatalf("failed to write candZ: %v", err)
-	}
-	tZ := now.Add(10 * time.Second)
-	if err := os.Chtimes(candZ, tZ, tZ); err != nil {
-		t.Fatalf("failed to set times on candZ: %v", err)
-	}
-
-	// Should select candZ because it has the closest timestamp, not candA which is first alphabetically.
-	got, err := keyMatch(knownKeyPath, searchDir)
-	if err != nil {
-		t.Fatalf("keyMatch returned unexpected error: %v", err)
-	}
-	if got != candZ {
-		t.Errorf("keyMatch got %q, want closest candidate %q", got, candZ)
-	}
-}
-
-func TestKeyMatch_IgnoresNonRegularFiles(t *testing.T) {
-	tmpDir := t.TempDir()
-	now := time.Now()
-
-	knownKeyPath := filepath.Join(tmpDir, "known_key")
-	if err := ioutil.WriteFile(knownKeyPath, []byte("known key content"), 0600); err != nil {
-		t.Fatalf("failed to write known key file: %v", err)
-	}
-	if err := os.Chtimes(knownKeyPath, now, now); err != nil {
-		t.Fatalf("failed to set times on known key file: %v", err)
-	}
-
-	searchDir := filepath.Join(tmpDir, "search_dir")
-	if err := os.Mkdir(searchDir, 0755); err != nil {
-		t.Fatalf("failed to create search dir: %v", err)
-	}
-
-	// Subdirectory with exact timestamp match. Must be ignored because it is not a regular file.
-	subDir := filepath.Join(searchDir, "0_subdir_candidate")
-	if err := os.Mkdir(subDir, 0755); err != nil {
-		t.Fatalf("failed to create subdir: %v", err)
-	}
-	if err := os.Chtimes(subDir, now, now); err != nil {
-		t.Fatalf("failed to set times on subdir: %v", err)
-	}
-
-	// Regular candidate with 1 minute difference.
-	cand := filepath.Join(searchDir, "valid_candidate")
-	if err := ioutil.WriteFile(cand, []byte("valid cand"), 0600); err != nil {
-		t.Fatalf("failed to write cand: %v", err)
-	}
-	tCand := now.Add(1 * time.Minute)
-	if err := os.Chtimes(cand, tCand, tCand); err != nil {
-		t.Fatalf("failed to set times on cand: %v", err)
-	}
-
-	got, err := keyMatch(knownKeyPath, searchDir)
-	if err != nil {
-		t.Fatalf("keyMatch returned unexpected error: %v", err)
-	}
-	if got != cand {
-		t.Errorf("keyMatch got %q, want regular file candidate %q", got, cand)
-	}
-}
-
-func TestKeyMatch_NonRegularKeyPath(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	// A directory passed as keyPath should fail validation.
-	dirKeyPath := filepath.Join(tmpDir, "dir_key")
-	if err := os.Mkdir(dirKeyPath, 0755); err != nil {
-		t.Fatalf("failed to create dir key: %v", err)
-	}
-
-	searchDir := filepath.Join(tmpDir, "search_dir")
-	if err := os.Mkdir(searchDir, 0755); err != nil {
-		t.Fatalf("failed to create search dir: %v", err)
-	}
-
-	_, err := keyMatch(dirKeyPath, searchDir)
-	if err == nil {
-		t.Errorf("keyMatch expected error when keyPath is not a regular file, got nil")
-	}
-}
-
-func TestKeyMatch_OutsideTolerance(t *testing.T) {
-	tmpDir := t.TempDir()
-	now := time.Now()
-
-	knownKeyPath := filepath.Join(tmpDir, "known_key")
-	if err := ioutil.WriteFile(knownKeyPath, []byte("known key content"), 0600); err != nil {
-		t.Fatalf("failed to write known key file: %v", err)
-	}
-	if err := os.Chtimes(knownKeyPath, now, now); err != nil {
-		t.Fatalf("failed to set times on known key file: %v", err)
-	}
-
-	searchDir := filepath.Join(tmpDir, "search_dir")
-	if err := os.Mkdir(searchDir, 0755); err != nil {
-		t.Fatalf("failed to create search dir: %v", err)
-	}
-
-	// Candidate file outside the 5-minute tolerance (6 minutes difference).
-	candOld := filepath.Join(searchDir, "old_candidate")
-	if err := ioutil.WriteFile(candOld, []byte("old cand"), 0600); err != nil {
-		t.Fatalf("failed to write candOld: %v", err)
-	}
-	tOld := now.Add(6 * time.Minute)
-	if err := os.Chtimes(candOld, tOld, tOld); err != nil {
-		t.Fatalf("failed to set times on candOld: %v", err)
-	}
-
-	got, err := keyMatch(knownKeyPath, searchDir)
-	if err != nil {
-		t.Fatalf("keyMatch returned unexpected error: %v", err)
-	}
-	if got != "" {
-		t.Errorf("keyMatch expected empty string for candidates outside tolerance, got %q", got)
+	for _, tc := range []struct {
+		name    string
+		entries []entry
+		want    string
+	}{
+		{
+			name: "closest_trusted_regular_file",
+			entries: []entry{
+				{name: "0_subdir", dir: true},
+				{name: keyTempPrefix + "1"},
+				{name: "0_untrusted", untrusted: true},
+				{name: "a_candidate", offset: 4 * time.Second},
+				{name: "z_candidate", offset: time.Second},
+			},
+			want: "z_candidate",
+		},
+		{
+			name:    "outside_tolerance",
+			entries: []entry{{name: "late_candidate", offset: 10 * time.Second}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, now := t.TempDir(), time.Now()
+			var untrusted []string
+			for _, e := range tc.entries {
+				p := filepath.Join(dir, e.name)
+				if e.dir {
+					if err := os.Mkdir(p, 0755); err != nil {
+						t.Fatalf("os.Mkdir(%q) failed: %v", p, err)
+					}
+				} else if err := os.WriteFile(p, []byte("key"), 0600); err != nil {
+					t.Fatalf("os.WriteFile(%q) failed: %v", p, err)
+				}
+				if err := os.Chtimes(p, now.Add(e.offset), now.Add(e.offset)); err != nil {
+					t.Fatalf("os.Chtimes(%q) failed: %v", p, err)
+				}
+				if e.untrusted {
+					untrusted = append(untrusted, p)
+				}
+			}
+			withUntrustedPaths(t, untrusted...)
+			got, err := keyMatchFromTime(now, dir)
+			if err != nil {
+				t.Fatalf("keyMatchFromTime(%v, %q) unexpected error: %v", now, dir, err)
+			}
+			want := ""
+			if tc.want != "" {
+				want = filepath.Join(dir, tc.want)
+			}
+			if got != want {
+				t.Errorf("keyMatchFromTime(%v, %q) = %q, want %q", now, dir, got, want)
+			}
+		})
 	}
 }
 
@@ -874,23 +790,24 @@ func TestSetContainer(t *testing.T) {
 func TestKey_SetACL(t *testing.T) {
 	tmpDir := t.TempDir()
 	cngFile := filepath.Join(tmpDir, "cng_key")
-	if err := os.WriteFile(cngFile, []byte("cng key"), 0600); err != nil {
-		t.Fatalf("os.WriteFile(%q) failed: %v", cngFile, err)
-	}
 	capiFile := filepath.Join(tmpDir, "capi_key")
-	if err := os.WriteFile(capiFile, []byte("capi key"), 0600); err != nil {
-		t.Fatalf("os.WriteFile(%q) failed: %v", capiFile, err)
-	}
+	untrustedFile := filepath.Join(tmpDir, "untrusted_key")
+	mustWriteKeyFile(t, cngFile, "cng key")
+	mustWriteKeyFile(t, capiFile, "capi key")
+	mustWriteKeyFile(t, untrustedFile, "decoy")
 	subDir := filepath.Join(tmpDir, "non_regular_dir")
 	if err := os.Mkdir(subDir, 0755); err != nil {
 		t.Fatalf("os.Mkdir(%q) failed: %v", subDir, err)
 	}
 	missingFile := filepath.Join(tmpDir, "missing_key")
+	withUntrustedPaths(t, untrustedFile)
 
 	tests := []struct {
 		name            string
 		container       string
 		legacyContainer string
+		sid             string
+		perm            string
 		wantErrSubstr   string
 	}{
 		{
@@ -931,26 +848,42 @@ func TestKey_SetACL(t *testing.T) {
 			name:          "both_containers_empty",
 			wantErrSubstr: "both key container paths are empty",
 		},
+		{
+			name:          "untrusted_owner_container",
+			container:     untrustedFile,
+			wantErrSubstr: "untrusted key file owner",
+		},
+		{
+			name:      "unmapped_account_name",
+			container: cngFile,
+			sid:       "certtostore_unmapped_sid_test",
+			perm:      "RX",
+		},
+		{
+			name:          "invalid_permission_q",
+			container:     cngFile,
+			sid:           "*S-1-1-0",
+			perm:          "Q",
+			wantErrSubstr: "unable to grant Q access",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			key := &Key{
-				Container:       tc.container,
-				LegacyContainer: tc.legacyContainer,
+			key := &Key{Container: tc.container, LegacyContainer: tc.legacyContainer}
+			sid, perm := tc.sid, tc.perm
+			if sid == "" {
+				sid, perm = "*S-1-1-0", "R"
 			}
-			err := key.SetACL("grant", "*S-1-1-0", "R")
-			if tc.wantErrSubstr != "" {
-				if err == nil {
-					t.Fatalf("key.SetACL() = nil, want error containing %q", tc.wantErrSubstr)
-				}
-				if !strings.Contains(err.Error(), tc.wantErrSubstr) {
-					t.Errorf("key.SetACL() error = %q, want error containing %q", err.Error(), tc.wantErrSubstr)
+			err := key.SetACL("grant", sid, perm)
+			if tc.wantErrSubstr == "" {
+				if err != nil {
+					t.Fatalf("key.SetACL(grant, %q, %q) on (%q, %q) unexpected error: %v", sid, perm, tc.container, tc.legacyContainer, err)
 				}
 				return
 			}
-			if err != nil {
-				t.Fatalf("key.SetACL() unexpected error: %v", err)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("key.SetACL(grant, %q, %q) on (%q, %q) = %v, want error containing %q", sid, perm, tc.container, tc.legacyContainer, err, tc.wantErrSubstr)
 			}
 		})
 	}
@@ -961,68 +894,63 @@ func TestSoftwareKeyContainers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UserSID() unexpected error: %v", err)
 	}
+	type keyEntry struct {
+		name      string
+		offset    time.Duration
+		untrusted bool
+	}
+	const (
+		machine = certStoreLocalMachine
+		user    = certStoreCurrentUser
+	)
 
 	tests := []struct {
-		name          string
-		storeDomain   uint32
-		uniqueID      string
-		writeCNGName  string
-		writeCAPIName string
-		wantCNGName   string
-		wantCAPIName  string
-		wantErrSubstr string
+		name, uniqueID            string
+		storeDomain               uint32
+		matchLegacy, omitCAPIDir  bool
+		cng, capi                 []keyEntry
+		wantCNG, wantCAPI, errSub string
 	}{
+		{name: "capi_only_local_machine", storeDomain: machine, uniqueID: "capi_unique_id", capi: []keyEntry{{name: "capi_unique_id"}}, wantCAPI: "capi_unique_id"},
 		{
-			name:          "capi_only_local_machine",
-			storeDomain:   certStoreLocalMachine,
-			uniqueID:      "capi_unique_id",
-			writeCAPIName: "capi_unique_id",
-			wantCAPIName:  "capi_unique_id",
+			name: "capi_with_matching_cng_local_machine", storeDomain: machine, matchLegacy: true, uniqueID: "capi_unique_id",
+			cng: []keyEntry{{name: "cng_partner_id"}}, capi: []keyEntry{{name: "capi_unique_id"}},
+			wantCNG: "cng_partner_id", wantCAPI: "capi_unique_id",
+		},
+		{name: "cng_only_local_machine", storeDomain: machine, uniqueID: "cng_unique_id", cng: []keyEntry{{name: "cng_unique_id"}}, wantCNG: "cng_unique_id"},
+		{
+			name: "cng_with_matching_capi_local_machine", storeDomain: machine, matchLegacy: true, uniqueID: "cng_unique_id",
+			cng: []keyEntry{{name: "cng_unique_id"}}, capi: []keyEntry{{name: "capi_partner_id"}},
+			wantCNG: "cng_unique_id", wantCAPI: "capi_partner_id",
+		},
+		{name: "capi_only_current_user", storeDomain: user, uniqueID: "capi_user_unique_id", capi: []keyEntry{{name: "capi_user_unique_id"}}, wantCAPI: "capi_user_unique_id"},
+		{name: "missing_key_in_both_directories", storeDomain: machine, uniqueID: "missing_id", errSub: "unexpected key type"},
+		{name: "invalid_store_domain", storeDomain: 0, uniqueID: "any_id", errSub: "unexpected store domain"},
+		{
+			name: "cng_ignores_untrusted_decoy", storeDomain: machine, matchLegacy: true, uniqueID: "cng_id",
+			cng: []keyEntry{{name: "cng_id"}}, capi: []keyEntry{{name: keyTempPrefix + "1"}, {name: "0000_decoy", untrusted: true}},
+			wantCNG: "cng_id",
 		},
 		{
-			name:          "capi_with_matching_cng_local_machine",
-			storeDomain:   certStoreLocalMachine,
-			uniqueID:      "capi_unique_id",
-			writeCNGName:  "cng_partner_id",
-			writeCAPIName: "capi_unique_id",
-			wantCNGName:   "cng_partner_id",
-			wantCAPIName:  "capi_unique_id",
+			name: "dual_rsa_skips_closer_decoy", storeDomain: machine, matchLegacy: true, uniqueID: "cng_id",
+			cng:     []keyEntry{{name: "cng_id"}},
+			capi:    []keyEntry{{name: "0000_decoy", offset: 100 * time.Millisecond, untrusted: true}, {name: "zzzz_twin", offset: 2 * time.Second}},
+			wantCNG: "cng_id", wantCAPI: "zzzz_twin",
 		},
 		{
-			name:         "cng_only_local_machine",
-			storeDomain:  certStoreLocalMachine,
-			uniqueID:     "cng_unique_id",
-			writeCNGName: "cng_unique_id",
-			wantCNGName:  "cng_unique_id",
+			name: "machinekeys_squat_falls_through", storeDomain: machine, matchLegacy: true, uniqueID: "shared_id",
+			cng: []keyEntry{{name: "shared_id"}}, capi: []keyEntry{{name: "shared_id", untrusted: true}}, wantCNG: "shared_id",
 		},
 		{
-			name:          "cng_with_matching_capi_local_machine",
-			storeDomain:   certStoreLocalMachine,
-			uniqueID:      "cng_unique_id",
-			writeCNGName:  "cng_unique_id",
-			writeCAPIName: "capi_partner_id",
-			wantCNGName:   "cng_unique_id",
-			wantCAPIName:  "capi_partner_id",
+			name: "no_legacy_ignores_boot_key", storeDomain: machine, uniqueID: "cng_id",
+			cng: []keyEntry{{name: "cng_id"}}, capi: []keyEntry{{name: "f686aace6942fb7f7ceb231212eef4a4_boot"}}, wantCNG: "cng_id",
 		},
+		{name: "missing_peer_dir", storeDomain: machine, matchLegacy: true, uniqueID: "cng_id", cng: []keyEntry{{name: "cng_id"}}, omitCAPIDir: true, wantCNG: "cng_id"},
 		{
-			name:          "capi_only_current_user",
-			storeDomain:   certStoreCurrentUser,
-			uniqueID:      "capi_user_unique_id",
-			writeCAPIName: "capi_user_unique_id",
-			wantCAPIName:  "capi_user_unique_id",
+			name: "untrusted_in_both_directories", storeDomain: machine, uniqueID: "bad_id",
+			cng: []keyEntry{{name: "bad_id", untrusted: true}}, capi: []keyEntry{{name: "bad_id", untrusted: true}}, errSub: "unexpected key type",
 		},
-		{
-			name:          "missing_key_in_both_directories",
-			storeDomain:   certStoreLocalMachine,
-			uniqueID:      "missing_id",
-			wantErrSubstr: "unexpected key type",
-		},
-		{
-			name:          "invalid_store_domain",
-			storeDomain:   0,
-			uniqueID:      "any_id",
-			wantErrSubstr: "unexpected store domain",
-		},
+		{name: "traversal_unique_id", storeDomain: machine, uniqueID: `..\evil`, errSub: "invalid key container location"},
 	}
 
 	for _, tc := range tests {
@@ -1039,51 +967,344 @@ func TestSoftwareKeyContainers(t *testing.T) {
 			if err := os.MkdirAll(cngDir, 0755); err != nil {
 				t.Fatalf("os.MkdirAll(%q) failed: %v", cngDir, err)
 			}
-			if err := os.MkdirAll(capiDir, 0755); err != nil {
-				t.Fatalf("os.MkdirAll(%q) failed: %v", capiDir, err)
+			if !tc.omitCAPIDir {
+				if err := os.MkdirAll(capiDir, 0755); err != nil {
+					t.Fatalf("os.MkdirAll(%q) failed: %v", capiDir, err)
+				}
 			}
 
 			now := time.Now()
-			for dir, fileName := range map[string]string{cngDir: tc.writeCNGName, capiDir: tc.writeCAPIName} {
-				if fileName == "" {
-					continue
-				}
-				p := filepath.Join(dir, fileName)
-				if err := os.WriteFile(p, []byte("key material"), 0600); err != nil {
-					t.Fatalf("os.WriteFile(%q) failed: %v", p, err)
-				}
-				if err := os.Chtimes(p, now, now); err != nil {
-					t.Fatalf("os.Chtimes(%q) failed: %v", p, err)
+			var untrusted []string
+			for dir, entries := range map[string][]keyEntry{cngDir: tc.cng, capiDir: tc.capi} {
+				for _, e := range entries {
+					p := filepath.Join(dir, e.name)
+					mustWriteKeyFile(t, p, "key material")
+					if err := os.Chtimes(p, now.Add(e.offset), now.Add(e.offset)); err != nil {
+						t.Fatalf("os.Chtimes(%q) failed: %v", p, err)
+					}
+					if e.untrusted {
+						untrusted = append(untrusted, p)
+					}
 				}
 			}
+			withUntrustedPaths(t, untrusted...)
 
-			gotCNG, gotCAPI, err := softwareKeyContainers(tc.uniqueID, tc.storeDomain)
-			if tc.wantErrSubstr != "" {
-				if err == nil {
-					t.Fatalf("softwareKeyContainers(%q, %d) = nil error, want error containing %q", tc.uniqueID, tc.storeDomain, tc.wantErrSubstr)
-				}
-				if !strings.Contains(err.Error(), tc.wantErrSubstr) {
-					t.Errorf("softwareKeyContainers(%q, %d) error = %q, want error containing %q", tc.uniqueID, tc.storeDomain, err.Error(), tc.wantErrSubstr)
+			gotCNG, gotCAPI, err := softwareKeyContainers(tc.uniqueID, tc.storeDomain, tc.matchLegacy)
+			if tc.errSub != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.errSub) {
+					t.Fatalf("softwareKeyContainers(%q, %d, %t) = %v, want error containing %q", tc.uniqueID, tc.storeDomain, tc.matchLegacy, err, tc.errSub)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("softwareKeyContainers(%q, %d) unexpected error: %v", tc.uniqueID, tc.storeDomain, err)
+				t.Fatalf("softwareKeyContainers(%q, %d, %t) unexpected error: %v", tc.uniqueID, tc.storeDomain, tc.matchLegacy, err)
 			}
-
 			var wantCNG, wantCAPI string
-			if tc.wantCNGName != "" {
-				wantCNG = filepath.Join(cngDir, tc.wantCNGName)
+			if tc.wantCNG != "" {
+				wantCNG = filepath.Join(cngDir, tc.wantCNG)
 			}
-			if tc.wantCAPIName != "" {
-				wantCAPI = filepath.Join(capiDir, tc.wantCAPIName)
+			if tc.wantCAPI != "" {
+				wantCAPI = filepath.Join(capiDir, tc.wantCAPI)
 			}
-			if gotCNG != wantCNG {
-				t.Errorf("softwareKeyContainers(%q, %d) cng = %q, want %q", tc.uniqueID, tc.storeDomain, gotCNG, wantCNG)
-			}
-			if gotCAPI != wantCAPI {
-				t.Errorf("softwareKeyContainers(%q, %d) capi = %q, want %q", tc.uniqueID, tc.storeDomain, gotCAPI, wantCAPI)
+			if gotCNG != wantCNG || gotCAPI != wantCAPI {
+				t.Errorf("softwareKeyContainers(%q, %d, %t) = (%q, %q), want (%q, %q)", tc.uniqueID, tc.storeDomain, tc.matchLegacy, gotCNG, gotCAPI, wantCNG, wantCAPI)
 			}
 		})
+	}
+}
+
+func withUntrustedPaths(t *testing.T, paths ...string) {
+	t.Helper()
+	if len(paths) == 0 {
+		return
+	}
+	untrusted := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		untrusted[strings.ToLower(filepath.Clean(p))] = true
+	}
+	orig := fnCheckKeyOwner
+	t.Cleanup(func() { fnCheckKeyOwner = orig })
+	fnCheckKeyOwner = func(path string, h windows.Handle) error {
+		if untrusted[strings.ToLower(filepath.Clean(path))] {
+			return fmt.Errorf("untrusted key file owner for %q", path)
+		}
+		return checkKeyOwner(path, h)
+	}
+}
+
+func mustWriteKeyFile(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", path, err)
+	}
+}
+
+func TestIsTrustedKeyOwner(t *testing.T) {
+	sid := func(s string) *windows.SID {
+		v, err := windows.StringToSid(s)
+		if err != nil {
+			t.Fatalf("windows.StringToSid(%q) failed: %v", s, err)
+		}
+		return v
+	}
+	caller := sid("S-1-5-21-100-200-300-1001")
+	for _, tc := range []struct {
+		name          string
+		owner, caller *windows.SID
+		want          bool
+	}{
+		{name: "system", owner: sid("S-1-5-18"), caller: caller, want: true},
+		{name: "administrators", owner: sid("S-1-5-32-544"), caller: caller, want: true},
+		{name: "matching_caller", owner: caller, caller: caller, want: true},
+		{name: "different_user", owner: sid("S-1-5-21-100-200-300-9999"), caller: caller, want: false},
+		{name: "nil_owner", caller: caller, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isTrustedKeyOwner(tc.owner, tc.caller); got != tc.want {
+				t.Errorf("isTrustedKeyOwner(%v, %v) = %v, want %v", tc.owner, tc.caller, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckKeyOwner(t *testing.T) {
+	// System32 DLLs are WinSxS-hardlinked, so call checkKeyOwner directly.
+	tmp := filepath.Join(t.TempDir(), "owned_key")
+	mustWriteKeyFile(t, tmp, "key")
+	sysDLL := filepath.Join(os.Getenv("SystemRoot"), "System32", "kernel32.dll")
+	for _, tc := range []struct {
+		name, path, wantErr string
+	}{
+		{name: "caller_owned_temp_file", path: tmp},
+		{name: "trusted_installer_dll", path: sysDLL, wantErr: "untrusted key file owner"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := os.Open(tc.path)
+			if err != nil {
+				t.Fatalf("os.Open(%q) failed: %v", tc.path, err)
+			}
+			defer f.Close()
+			err = checkKeyOwner(tc.path, windows.Handle(f.Fd()))
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("checkKeyOwner(%q) unexpected error: %v", tc.path, err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("checkKeyOwner(%q) = %v, want error containing %q", tc.path, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestShouldMatchLegacy(t *testing.T) {
+	for _, tc := range []struct {
+		name, prov, alg string
+		want            bool
+	}{
+		{name: "legacy_rsa", prov: ProviderMSLegacy, alg: "RSA", want: true},
+		{name: "legacy_ecdsa", prov: ProviderMSLegacy, alg: "ECDSA", want: false},
+		{name: "software_rsa", prov: ProviderMSSoftware, alg: "RSA", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := (&WinCertStore{ProvName: tc.prov}).shouldMatchLegacy(tc.alg); got != tc.want {
+				t.Errorf("shouldMatchLegacy(%q) for %q = %v, want %v", tc.alg, tc.prov, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOpenKeyFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	wantMtime := time.Now().Add(-time.Minute).Truncate(time.Second)
+	regFile := filepath.Join(tmpDir, "regular_key")
+	mustWriteKeyFile(t, regFile, "key")
+	if err := os.Chtimes(regFile, wantMtime, wantMtime); err != nil {
+		t.Fatalf("os.Chtimes(%q) failed: %v", regFile, err)
+	}
+	junctionTarget := filepath.Join(tmpDir, "junction_target")
+	mustWriteKeyFile(t, filepath.Join(junctionTarget, "secret"), "s")
+	junctionPath := filepath.Join(tmpDir, "dir_junction")
+	if out, err := exec.Command("cmd.exe", "/c", "mklink", "/J", junctionPath, junctionTarget).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J %q %q failed: %v (%s)", junctionPath, junctionTarget, err, out)
+	}
+	t.Cleanup(func() { _ = os.Remove(junctionPath) })
+
+	linkSrc, linkDst := filepath.Join(tmpDir, "link_src"), filepath.Join(tmpDir, "link_dst")
+	mustWriteKeyFile(t, linkSrc, "key")
+	if err := os.Link(linkSrc, linkDst); err != nil {
+		t.Fatalf("os.Link(%q, %q) failed: %v", linkSrc, linkDst, err)
+	}
+
+	for _, tc := range []struct {
+		name, path, wantErr string
+	}{
+		{name: "regular_file", path: regFile},
+		{name: "directory_junction", path: junctionPath, wantErr: "is not a regular file"},
+		{name: "hardlinked_file", path: linkDst, wantErr: "unexpected hardlink count 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mtime, err := statKeyFile(tc.path)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("statKeyFile(%q) = %v, want error containing %q", tc.path, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("statKeyFile(%q) unexpected error: %v", tc.path, err)
+			}
+			if !mtime.Equal(wantMtime) {
+				t.Errorf("statKeyFile(%q) mtime = %v, want %v", tc.path, mtime, wantMtime)
+			}
+		})
+	}
+}
+
+func TestCopyFile(t *testing.T) {
+	const (
+		longExisting = "existing-longer-destination-key-content-that-must-be-truncated"
+		shortPayload = "short-key"
+	)
+	for _, tc := range []struct {
+		name, srcData, dstInit, wantDst string
+		dstAttrs                        uint32
+		untrustedSrc, untrustedDst      bool
+		wantErr                         bool
+	}{
+		{
+			name:    "new_destination",
+			srcData: "fresh-key-material",
+			wantDst: "fresh-key-material",
+		},
+		{
+			name:     "overwrites_system_readonly_dst_with_shorter_src",
+			srcData:  shortPayload,
+			dstInit:  longExisting,
+			dstAttrs: windows.FILE_ATTRIBUTE_SYSTEM | windows.FILE_ATTRIBUTE_READONLY,
+			wantDst:  shortPayload,
+		},
+		{
+			name:         "rejects_untrusted_src_existing_dst",
+			srcData:      "decoy",
+			untrustedSrc: true,
+			dstInit:      "keep-intact",
+			wantErr:      true,
+			wantDst:      "keep-intact",
+		},
+		{
+			name:         "rejects_untrusted_readonly_dst",
+			srcData:      shortPayload,
+			dstInit:      "keep-ro",
+			dstAttrs:     windows.FILE_ATTRIBUTE_READONLY,
+			untrustedDst: true,
+			wantErr:      true,
+			wantDst:      "keep-ro",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			src, dst := filepath.Join(tmpDir, "src_key"), filepath.Join(tmpDir, "dst_key")
+			mustWriteKeyFile(t, src, tc.srcData)
+			var untrusted []string
+			if tc.untrustedSrc {
+				untrusted = append(untrusted, src)
+			}
+			if tc.dstInit != "" {
+				mustWriteKeyFile(t, dst, tc.dstInit)
+				if tc.dstAttrs != 0 {
+					p, err := windows.UTF16PtrFromString(dst)
+					if err != nil || windows.SetFileAttributes(p, tc.dstAttrs) != nil {
+						t.Fatalf("SetFileAttributes(%q, %#x) failed", dst, tc.dstAttrs)
+					}
+					t.Cleanup(func() { _ = windows.SetFileAttributes(p, windows.FILE_ATTRIBUTE_NORMAL) })
+				}
+			}
+			if tc.untrustedDst {
+				untrusted = append(untrusted, dst)
+			}
+			withUntrustedPaths(t, untrusted...)
+
+			if err := copyFile(src, dst); (err != nil) != tc.wantErr {
+				t.Fatalf("copyFile(%q, %q) error = %v, wantErr %v", src, dst, err, tc.wantErr)
+			}
+			if matches, _ := filepath.Glob(filepath.Join(tmpDir, keyTempPrefix+"*")); len(matches) != 0 {
+				t.Errorf("copyFile(%q, %q) left temporary files: %v", src, dst, matches)
+			}
+			if got, err := os.ReadFile(dst); err != nil || string(got) != tc.wantDst {
+				t.Errorf("os.ReadFile(%q) = (%q, %v), want (%q, nil)", dst, got, err, tc.wantDst)
+			}
+		})
+	}
+}
+
+func TestWinCertStore_LegacyMachineKeyContainers(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("creating machine keys requires an elevated token")
+	}
+	const ppUniqueContainer = 36 // PP_UNIQUE_CONTAINER
+	container := fmt.Sprintf("certtostore-legacy-test-%d", time.Now().UnixNano())
+	containerW, legacyProvW := wide(container), wide(ProviderMSLegacy)
+	store, err := OpenWinCertStore(ProviderMSSoftware, container, nil, nil, true)
+	if err != nil {
+		t.Fatalf("OpenWinCertStore(%q, legacyKey=true) failed: %v", container, err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	var key *Key
+	t.Cleanup(func() {
+		if key != nil {
+			_ = freeObject(key.handle)
+		}
+		var kh uintptr
+		if r, _, _ := nCryptOpenKey.Call(store.Prov, uintptr(unsafe.Pointer(&kh)), uintptr(unsafe.Pointer(containerW)), 0, store.keyAccessFlags); r == 0 {
+			if r, _, err := nCryptDeleteKey.Call(kh, 0); r != 0 {
+				_ = freeObject(kh)
+				t.Errorf("NCryptDeleteKey(%q) returned %#x: %v", container, r, err)
+			}
+		}
+		var h windows.Handle
+		_ = windows.CryptAcquireContext(&h, containerW, legacyProvW, windows.PROV_RSA_FULL, windows.CRYPT_DELETEKEYSET|windows.CRYPT_MACHINE_KEYSET)
+	})
+
+	signer, err := store.Generate(GenerateOpts{Algorithm: RSA, Size: 2048})
+	if err != nil {
+		t.Fatalf("store.Generate(RSA 2048) in %q failed: %v", container, err)
+	}
+	var ok bool
+	if key, ok = signer.(*Key); !ok {
+		t.Fatalf("store.Generate(RSA 2048) in %q returned %T, want *Key", container, signer)
+	}
+
+	var prov windows.Handle
+	if err := windows.CryptAcquireContext(&prov, containerW, legacyProvW, windows.PROV_RSA_FULL, windows.CRYPT_MACHINE_KEYSET|windows.CRYPT_SILENT); err != nil {
+		t.Fatalf("CryptAcquireContext(%q, machine) failed: %v", container, err)
+	}
+	defer windows.CryptReleaseContext(prov, 0)
+	buf := make([]byte, windows.MAX_PATH)
+	n := uint32(len(buf))
+	getProvParam := windows.NewLazySystemDLL("advapi32.dll").NewProc("CryptGetProvParam")
+	if r, _, err := getProvParam.Call(uintptr(prov), ppUniqueContainer, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&n)), 0); r == 0 {
+		t.Fatalf("CryptGetProvParam(%q, PP_UNIQUE_CONTAINER) failed: %v", container, err)
+	}
+	cryptoDir := filepath.Join(os.Getenv("ProgramData"), "Microsoft", "Crypto")
+	wantLegacy := filepath.Join(cryptoDir, "RSA", "MachineKeys", strings.TrimRight(string(buf[:n]), "\x00"))
+	if !strings.EqualFold(key.LegacyContainer, wantLegacy) {
+		t.Fatalf("key.LegacyContainer = %q, want %q for container %q", key.LegacyContainer, wantLegacy, container)
+	}
+	if wantDir := filepath.Join(cryptoDir, "Keys"); !strings.EqualFold(filepath.Dir(key.Container), wantDir) {
+		t.Fatalf("key.Container = %q, want a file in %q", key.Container, wantDir)
+	}
+	if err := key.SetACL("grant", "*S-1-5-11", "R"); err != nil {
+		t.Fatalf("key.SetACL(grant, *S-1-5-11, R) on (%q, %q) failed: %v", key.Container, key.LegacyContainer, err)
+	}
+	for _, p := range []string{key.Container, key.LegacyContainer} {
+		sd, err := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatalf("GetNamedSecurityInfo(%q) failed: %v", p, err)
+		}
+		if sddl := sd.String(); !strings.Contains(sddl, ";AU)") && !strings.Contains(sddl, ";S-1-5-11)") {
+			t.Errorf("DACL of %q = %q, want Authenticated Users grant", p, sddl)
+		}
 	}
 }
